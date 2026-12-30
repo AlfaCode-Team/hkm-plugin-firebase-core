@@ -1,0 +1,84 @@
+{
+    "name": "firebase-core",
+    "version": "1.0.0",
+    "kernel": "^1.21.0",
+    "solves": "firebase.core",
+    "type": "module",
+    "requires": [
+        "http.client"
+    ],
+    "exposes": [
+        "Plugins\\FirebaseCore\\API\\Contracts\\FirebaseAppContract",
+        "Plugins\\FirebaseCore\\API\\Contracts\\FirebaseTransportContract",
+        "Plugins\\FirebaseCore\\API\\Contracts\\GoogleTokenContract",
+        "Plugins\\FirebaseCore\\API\\Contracts\\GoogleSignerContract",
+        "Plugins\\FirebaseCore\\API\\Contracts\\TokenVerifierContract"
+    ],
+    "routes": [],
+    "emits": [],
+    "listens": [],
+    "config": [
+        {
+            "key": "FIREBASE_CREDENTIALS",
+            "type": "string",
+            "required": false
+        },
+        {
+            "key": "FIREBASE_PROJECT_ID",
+            "type": "string",
+            "required": false
+        },
+        {
+            "key": "FIREBASE_PROJECT_NUMBER",
+            "type": "string",
+            "required": false
+        },
+        {
+            "key": "FIREBASE_TENANT_ID",
+            "type": "string",
+            "required": false
+        },
+        {
+            "key": "FIREBASE_TIMEOUT",
+            "type": "int",
+            "required": false,
+            "default": 15
+        },
+        {
+            "key": "FIREBASE_CONNECT_TIMEOUT",
+            "type": "int",
+            "required": false,
+            "default": 5
+        },
+        {
+            "key": "GOOGLE_APPLICATION_CREDENTIALS",
+            "type": "string",
+            "required": false
+        },
+        {
+            "key": "FIRESTORE_EMULATOR_HOST",
+            "type": "string",
+            "required": false
+        },
+        {
+            "key": "FIREBASE_AUTH_EMULATOR_HOST",
+            "type": "string",
+            "required": false
+        },
+        {
+            "key": "FIREBASE_DATABASE_EMULATOR_HOST",
+            "type": "string",
+            "required": false
+        },
+        {
+            "key": "FIREBASE_STORAGE_EMULATOR_HOST",
+            "type": "string",
+            "required": false
+        },
+        {
+            "key": "PUBSUB_EMULATOR_HOST",
+            "type": "string",
+            "required": false
+        }
+    ]
+}

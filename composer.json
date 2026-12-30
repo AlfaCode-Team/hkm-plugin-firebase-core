@@ -1,0 +1,38 @@
+{
+    "name": "alfacode-team/hkm-plugin-firebase-core",
+    "description": "Firebase credentials, access tokens, signing and token verification for the HKM kernel. No SDK, no gRPC.",
+    "type": "library",
+    "license": "MIT",
+    "keywords": [
+        "hkm-kernel",
+        "plugin",
+        "php",
+        "firebase.core",
+        "firebase",
+        "google-cloud",
+        "oauth2",
+        "workload-identity"
+    ],
+    "require": {
+        "php": ">=8.4",
+        "ext-openssl": "*",
+        "ext-json": "*"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11 || ^12 || ^13"
+    },
+    "autoload": {
+        "psr-4": {
+            "Plugins\\FirebaseCore\\": ""
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Plugins\\FirebaseCore\\Tests\\": "tests/"
+        }
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "stable"
+}

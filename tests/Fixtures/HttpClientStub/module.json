@@ -1,0 +1,15 @@
+{
+    "name": "http-client-stub",
+    "version": "1.0.0",
+    "kernel": "^1.21.0",
+    "solves": "http.client",
+    "type": "module",
+    "requires": [],
+    "exposes": [
+        "AlfacodeTeam\\PhpServicePlatform\\Kernel\\Ports\\HttpClientPort"
+    ],
+    "routes": [],
+    "emits": [],
+    "listens": [],
+    "config": []
+}
