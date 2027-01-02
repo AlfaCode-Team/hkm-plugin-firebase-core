@@ -42,8 +42,15 @@ use Plugins\FirebaseCore\Infrastructure\Jwt\PublicKeys;
  * an "accept unsigned tokens when the emulator variable is set" branch is one
  * stray environment variable away from accepting forged tokens in production.
  *
- * A project testing against the emulator should point its Auth plugin at the
- * emulator's own verification, not weaken this.
+ * The consequence, stated plainly because the earlier wording here pointed at a
+ * mechanism that does not exist: FIREBASE_AUTH_EMULATOR_HOST is honoured by
+ * endpoint(), by describe() and by the production guard, but NO plugin in this
+ * set can sign a user in against the Auth emulator. hkm-plugin-auth's
+ * FirebaseAuthLayer verifies through this class and therefore refuses every
+ * emulator token. A project that needs that path has to bind its own
+ * TokenVerifierContract — Provider::register() honours an existing binding
+ * precisely so a test harness can — and it owns the consequences of whatever it
+ * accepts. There is no flag here that will do it, by design.
  */
 final class FirebaseTokenVerifier implements TokenVerifierContract
 {
@@ -110,8 +117,16 @@ final class FirebaseTokenVerifier implements TokenVerifierContract
         // accept a token minted for any project.
         $number = $this->project->requireNumber('token.appcheck');
 
+        // Stripped ONCE, up front, because the stripped value has to reach both
+        // the offline verify AND the consume call below. Stripping only at the
+        // verify meant a `Bearer `-prefixed token passed verification and was
+        // then sent to Google verbatim as the app_check_token, which the API
+        // rejects — surfacing as a 503 "verification could not run" for a token
+        // that was in fact perfectly valid.
+        $token = $this->strip($token);
+
         $verified = JwtDecoder::verify(
-            token:            $this->strip($token),
+            token:            $token,
             keys:             $this->keys->fetch(PublicKeys::APP_CHECK_URL),
             expectedIssuer:   self::APP_CHECK_ISSUER_PREFIX . $number,
             // The audience is a LIST of resource names on an App Check token,
@@ -157,7 +172,13 @@ final class FirebaseTokenVerifier implements TokenVerifierContract
             \sprintf('%s/v1beta/projects/%s:verifyAppCheckToken', self::APP_CHECK_VERIFY_HOST, $projectNumber),
             Scope::set(Scope::Firebase),
             ['app_check_token' => $token],
-            retries: 1,
+            // retries: 0 — consuming a token is NOT idempotent. With a retry, a
+            // first call that succeeded but whose response was lost gets sent
+            // again, and the second answer is `alreadyConsumed: true` — so the
+            // retry refuses a request the server had already accepted. A lost
+            // response must surface to the caller, who retries with a FRESH
+            // token; it must never be re-sent with the spent one.
+            retries: 0,
         );
 
         if (($body['alreadyConsumed'] ?? false) === true) {

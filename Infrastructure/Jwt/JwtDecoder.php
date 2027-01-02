@@ -82,10 +82,22 @@ final class JwtDecoder
         $alg = (string) ($header['alg'] ?? '');
 
         if ($alg !== 'RS256') {
+            // `alg: none` gets its own sentence because it has exactly one
+            // cause in practice: the Auth emulator, which mints unsigned
+            // tokens. Without it an operator reads a correct refusal as a bug
+            // in this verifier and goes looking for a configuration switch that
+            // does not and will not exist.
+            $hint = $alg === 'none'
+                ? ' An unsigned token is what the Firebase Auth emulator issues. This verifier '
+                    . 'refuses them in every configuration — see the class docblock — so a project '
+                    . 'cannot verify emulator-issued tokens through firebase.core.'
+                : '';
+
             throw TokenException::rejected(\sprintf(
                 'The token declares alg "%s"; Firebase signs these with RS256 only. A token '
-                . 'declaring another algorithm is refused without being verified.',
+                . 'declaring another algorithm is refused without being verified.%s',
                 $alg === '' ? '(absent)' : $alg,
+                $hint,
             ), $operation, ['alg' => $alg]);
         }
 

@@ -13,11 +13,13 @@ use AlfacodeTeam\PhpServicePlatform\Kernel\Security\SecurityVerdict;
 use AlfacodeTeam\PhpServicePlatform\Kernel\Support\Paths;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
+use Plugins\FirebaseCore\API\Contracts\AuthTokenContract;
 use Plugins\FirebaseCore\API\Contracts\FirebaseAppContract;
 use Plugins\FirebaseCore\API\Contracts\FirebaseTransportContract;
 use Plugins\FirebaseCore\API\Contracts\GoogleSignerContract;
 use Plugins\FirebaseCore\API\Contracts\GoogleTokenContract;
 use Plugins\FirebaseCore\API\Contracts\TokenVerifierContract;
+use Plugins\FirebaseCore\Infrastructure\Cli\FirebaseStatusCommand;
 use Plugins\FirebaseCore\Provider;
 use Plugins\FirebaseCore\Tests\Fixtures\HttpClientStub\Provider as HttpClientStubProvider;
 use Plugins\FirebaseCore\Tests\Support\ArrayCache;
@@ -119,7 +121,7 @@ final class BootTest extends TestCase
     }
 
     #[Test]
-    public function the_five_published_contracts_are_the_ones_a_consumer_injects(): void
+    public function the_six_published_contracts_are_the_ones_a_consumer_injects(): void
     {
         $expected = [
             FirebaseAppContract::class,
@@ -127,6 +129,10 @@ final class BootTest extends TestCase
             GoogleTokenContract::class,
             GoogleSignerContract::class,
             TokenVerifierContract::class,
+            // 1.2.0. NOT a method on FirebaseAppContract, deliberately: a
+            // project may bind its own app and a new method on that interface
+            // would break it. Built from the app's published surface instead.
+            AuthTokenContract::class,
         ];
 
         // Pinned so that dropping one from exposes[] — which makes it
@@ -154,6 +160,12 @@ final class BootTest extends TestCase
             'FIREBASE_TENANT_ID',
             'FIREBASE_TIMEOUT',
             'FIREBASE_CONNECT_TIMEOUT',
+            // Read by Provider::register() and FirebaseCore::fromEnvironment()
+            // to drive the emulator guard, and undeclared until 1.0.1. It is
+            // APP_-prefixed, so FrameworkVars treats it as the PROJECT's to own
+            // and `hkm plugins enable` will not write it per-plugin — declaring
+            // it is documentation, not a claim on it.
+            'APP_ENV',
             'GOOGLE_APPLICATION_CREDENTIALS',
             'FIRESTORE_EMULATOR_HOST',
             'FIREBASE_AUTH_EMULATOR_HOST',
@@ -184,16 +196,49 @@ final class BootTest extends TestCase
     }
 
     #[Test]
-    public function the_manifest_declares_no_routes_or_commands(): void
+    public function the_manifest_declares_no_routes_and_one_command(): void
     {
         $manifest = $this->moduleJson();
 
-        // Infrastructure other modules resolve. Anything registered on a
+        // Infrastructure other modules resolve. Anything registered on the HTTP
         // pipeline here would run on requests that never touch Firebase, which
         // is the opposite of the kernel's gated-demand principle.
         self::assertSame([], $manifest['routes']);
         self::assertArrayNotHasKey('groups', $manifest);
-        self::assertArrayNotHasKey('commands', $manifest);
+
+        // firebase:status is the one exception, and it is a diagnostic: the ADC
+        // chain has six steps and "which one won?" was answerable only by
+        // writing PHP until it existed. A command costs an HTTP request nothing
+        // — CliPipeline::defer() means it is not even constructed there.
+        self::assertCount(1, $manifest['commands']);
+        self::assertSame('firebase:status', $manifest['commands'][0]['name']);
+        self::assertSame(
+            FirebaseStatusCommand::class,
+            $manifest['commands'][0]['handler'],
+            'The manifest handler must name the class that exists, or `hkm firebase:status` '
+            . 'reports "Command not found" with nothing else wrong.',
+        );
+        self::assertTrue(class_exists(FirebaseStatusCommand::class));
+    }
+
+    #[Test]
+    public function the_status_command_is_registered_on_the_cli_pipeline(): void
+    {
+        // The manifest declaration is NOT enough on its own: DeclaredCommands
+        // skips any command whose constructor takes a parameter, and this one
+        // takes three. Without the $cli->defer() in Provider::boot() the
+        // command is declared, documented and absent — which is exactly how
+        // hkm-plugin-push lost push:status once.
+        // application() is what forces it: it runs materialize(), which executes
+        // the deferred closures, and only then registers the manifest-declared
+        // leftovers. CliPipeline::commands() on its own returns class-strings
+        // and never triggers either, so asserting on it would pass with the
+        // registration deleted.
+        self::assertTrue(
+            $this->kernel()->cli()->application()->has('firebase:status'),
+            'firebase:status is declared in module.json but not reachable by name — '
+            . 'Provider::boot() must register it on the CLI pipeline.',
+        );
     }
 
     #[Test]

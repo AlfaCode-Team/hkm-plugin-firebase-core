@@ -249,6 +249,24 @@ wrong, because the emulator answers happily.
 So boot **fails** when `APP_ENV` is production and any emulator variable is set.
 An unset `APP_ENV` is treated as production, which is the safe direction.
 
+### `FIREBASE_AUTH_EMULATOR_HOST` does not make emulator sign-in work
+
+The variable is honoured by `endpoint()`, by `describe()` and by the guard
+above, and **Firebase sign-in still cannot be exercised against the Auth
+emulator**. The emulator mints tokens with `alg: none` and an empty signature;
+`FirebaseTokenVerifier` refuses unsigned tokens in every configuration, because
+an "accept unsigned when emulated" branch is one stray variable away from
+accepting forged tokens in production. So `hkm-plugin-auth`'s
+`FirebaseAuthLayer` rejects every token the emulator issues, and no flag here
+will change that.
+
+A project that needs the path anyway has to bind its own
+`TokenVerifierContract` — `Provider::register()` honours an existing binding
+precisely so a harness can — and it owns whatever it then accepts.
+
+Emulated Firestore, Realtime Database and Storage are unaffected.
+`firebase:status` warns when this variable is set.
+
 The token verifier also refuses `alg: none`, which is what the Auth emulator
 mints, **in every configuration**. An "accept unsigned tokens when emulated"
 branch is one stray environment variable away from accepting forged tokens in
@@ -292,6 +310,45 @@ unaffected — it goes through `transport()->public()` and never asked for a tok
 Build URLs with `endpoint()` and the decision is already made.
 
 ---
+
+## Minting: custom tokens and session cookies
+
+`AuthTokenContract` is the other direction from verification — producing a
+credential for a user rather than checking one someone handed you.
+
+```php
+public function __construct(private AuthTokenContract $tokens) {}
+
+// Signed locally with the private key, or through IAM signBlob on a keyless
+// runtime. Developer claims go in NESTED, which is what Firebase reads.
+$custom = $this->tokens->createCustomToken('user-123', ['role' => 'editor']);
+
+// A network call, not a signature: Google mints this one, from an ID token
+// that must come from a recent sign-in (about five minutes).
+$cookie = $this->tokens->createSessionCookie($idToken, ttl: 86400);
+```
+
+**Developer claims are nested under `claims`.** Pass them to
+`createCustomToken()` and they land in the right place. Written at the top
+level of a hand-assembled token they are dropped in silence, and the symptom is
+a security rule that never matches.
+
+**Claims are visible to the client.** They are a channel for authorization
+facts the client may read, never for secrets.
+
+**Neither method is authorization.** Deciding that a request may mint a
+credential for user X is the calling module's job, in its service layer,
+against the store that owns memberships. A controller that passes a user id
+from request input into `createCustomToken()` has written an account-takeover
+endpoint, and nothing here can tell.
+
+Refused up front rather than at exchange: reserved claim names, a uid over 128
+**bytes**, a custom-token TTL outside 1–3600 seconds, and a cookie TTL outside
+Google's 5-minutes-to-14-days window.
+
+Note that `createSessionCookie()` against the **Auth emulator** returns a cookie
+this plugin's verifier will refuse — see the emulator section above. The round
+trip is the only part of that path that works.
 
 ## Token verification: three types, not interchangeable
 
@@ -458,6 +515,28 @@ verification perhaps one time in four. All four are tested.
 
 ---
 
+## `firebase:status`
+
+The ADC chain has six steps and every failure here looks the same from outside:
+a 401 or a 403 from a Google API, hours after a deploy. The command prints the
+identity, the signing mode and the full credential trace — which step won, and
+why each earlier one declined — and then **mints a real access token**.
+
+That last part is the point. Resolving a credential proves a file parsed. It
+proves nothing about a revoked key, a deleted service account, or a clock too
+far out for the JWT-bearer exchange, and each of those is silent until
+production.
+
+```
+hkm firebase:status             # resolve, describe, and exchange
+hkm firebase:status --offline   # resolve and describe only
+```
+
+Under an emulator the exchange is reported as **skipped**, not faked: an
+emulator takes the literal token `owner` and verifies nothing, so there is
+nothing the step could prove. No secret is printed — the signing email is an
+identity, not a credential.
+
 ## Testing
 
 ```sh
@@ -478,8 +557,17 @@ it is visible to `php -l` or a type checker.
 
 ## Verified / not verified
 
-**Verified**: 163 tests, 332 assertions, green on PHP 8.6.1, plus 3 live
-network tests run separately. The hand-built
+**Verified**: 207 tests, 467 assertions, green on PHP 8.6.1, plus 3 live
+network tests run separately. A custom token is checked **end to end**: minted
+through the real signer, then its RS256 signature verified with `openssl`
+against the matching public key and its claims decoded — so those are
+assertions about a JWT that cryptographically verifies, not about a string this
+plugin assembled. Verification is done with `openssl` rather than this plugin's
+own decoder, because a verifier sharing code with the minter can agree with it
+about something they are both wrong about. `firebase:status` is executed for real in
+`StatusCommandTest` — through `AbstractCommand::execute()` with a `BufferIO`,
+including the revoked-key path, where the resolve succeeds and the exchange is
+what fails. The hand-built
 JWK→PEM DER is byte-identical to openssl's own export of the same key, and a key
 rebuilt from a JWK verifies what the matching private key signed. Both JWT
 forgery classes (`alg: none`, `alg: HS256` with the public key as the HMAC

@@ -13,6 +13,7 @@ use AlfacodeTeam\PhpServicePlatform\Kernel\Pipelines\Worker\WorkerPipeline;
 use AlfacodeTeam\PhpServicePlatform\Kernel\Ports\CachePort;
 use AlfacodeTeam\PhpServicePlatform\Kernel\Ports\ClockPort;
 use AlfacodeTeam\PhpServicePlatform\Kernel\Ports\HttpClientPort;
+use Plugins\FirebaseCore\API\Contracts\AuthTokenContract;
 use Plugins\FirebaseCore\API\Contracts\FirebaseAppContract;
 use Plugins\FirebaseCore\API\Contracts\FirebaseTransportContract;
 use Plugins\FirebaseCore\API\Contracts\GoogleSignerContract;
@@ -88,6 +89,7 @@ final class Provider implements ModuleContract
             GoogleTokenContract::class,
             GoogleSignerContract::class,
             TokenVerifierContract::class,
+            AuthTokenContract::class,
         ];
     }
 
@@ -98,7 +100,13 @@ final class Provider implements ModuleContract
         // rather than overwriting, which is the convention the storage and
         // firestore plugins already follow.
         if (!$container->has(FirebaseAppContract::class)) {
-            $container->bind(FirebaseAppContract::class, static function ($c): FirebaseAppContract {
+            // singleton(), not bind(): "once per request" above is a promise
+            // this file did not keep until 1.2.0. bind() defaults to
+            // shared: false, so a request injecting FirebaseAppContract AND
+            // TokenVerifierContract resolved TWO apps — two credential
+            // resolutions and two in-process token memos. On a keyless runtime
+            // that is two metadata-server round trips on every request.
+            $container->singleton(FirebaseAppContract::class, static function ($c): FirebaseAppContract {
                 /** @var HttpClientPort $http */
                 $http = $c->make(HttpClientPort::class);
 
@@ -140,24 +148,46 @@ final class Provider implements ModuleContract
 
         // The four conveniences. Each resolves the one app, so a request that
         // injects several still holds one credential and one token cache.
-        $container->bind(
+        $container->singleton(
             FirebaseTransportContract::class,
             static fn($c): FirebaseTransportContract => $c->make(FirebaseAppContract::class)->transport(),
         );
 
-        $container->bind(
+        $container->singleton(
             GoogleTokenContract::class,
             static fn($c): GoogleTokenContract => $c->make(FirebaseAppContract::class)->tokens(),
         );
 
-        $container->bind(
+        $container->singleton(
             GoogleSignerContract::class,
             static fn($c): GoogleSignerContract => $c->make(FirebaseAppContract::class)->signer(),
         );
 
-        $container->bind(
+        $container->singleton(
             TokenVerifierContract::class,
             static fn($c): TokenVerifierContract => $c->make(FirebaseAppContract::class)->verifier(),
+        );
+
+        // Not a fifth convenience pointing into the app: a separate object
+        // built FROM the app's published surface. It deliberately adds nothing
+        // to FirebaseAppContract, because a project may bind its own app — for
+        // a test fake, or a pre-resolved app per tenant — and a new method on
+        // that interface would break every such binding at the next update.
+        $container->singleton(
+            AuthTokenContract::class,
+            static function ($c): AuthTokenContract {
+                $clock = null;
+
+                if ($c->has(ClockPort::class)) {
+                    /** @var ClockPort $clock */
+                    $clock = $c->make(ClockPort::class);
+                }
+
+                return new Infrastructure\Auth\FirebaseAuthTokens(
+                    $c->make(FirebaseAppContract::class),
+                    $clock,
+                );
+            },
         );
     }
 
@@ -167,9 +197,35 @@ final class Provider implements ModuleContract
         WorkerPipeline $worker,
         EventBus $events,
     ): void {
-        // Nothing. This module has no routes, no hooks and no subscriptions: it
-        // is infrastructure that other modules resolve, and anything it
-        // registered on a pipeline would run on requests that never touch
-        // Firebase.
+        // No routes, no hooks and no subscriptions: this is infrastructure that
+        // other modules resolve, and anything registered on the HTTP pipeline
+        // here would run on requests that never touch Firebase.
+        //
+        // One command, and it MUST be registered here rather than left to the
+        // manifest. `DeclaredCommands` skips any command whose constructor
+        // takes a parameter — optional ones included — because building it from
+        // the CoreContainer would wire it to core bindings rather than the ones
+        // a module chose. firebase:status takes three, so relying on the
+        // manifest alone leaves `hkm firebase:status` answering "Command not
+        // found", which is the same trap hkm-plugin-push fell into.
+        //
+        // Deferred, because every entry point constructs a CliPipeline — the
+        // HTTP one included — so resolving ports here unconditionally would be
+        // work an HTTP request pays for and never uses.
+        $cli->defer(static function (CliPipeline $cli): void {
+            // The CoreContainer. FirebaseAppContract is NOT in it: register()
+            // binds into the request-scoped ModuleContainer, which is where
+            // anything holding a credential belongs. That is why the command
+            // builds its own app through the published factory instead of
+            // receiving one — and why a resolution failure is its output
+            // rather than its undoing.
+            $core = $cli->container();
+
+            $cli->command(new Infrastructure\Cli\FirebaseStatusCommand(
+                http:  $core->has(HttpClientPort::class) ? $core->make(HttpClientPort::class) : null,
+                cache: $core->has(CachePort::class) ? $core->make(CachePort::class) : null,
+                clock: $core->has(ClockPort::class) ? $core->make(ClockPort::class) : null,
+            ));
+        });
     }
 }

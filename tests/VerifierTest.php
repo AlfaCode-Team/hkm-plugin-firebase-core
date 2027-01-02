@@ -11,6 +11,8 @@ use Plugins\FirebaseCore\Domain\Exceptions\TokenException;
 use Plugins\FirebaseCore\Domain\ValueObjects\Project;
 use Plugins\FirebaseCore\Infrastructure\Jwt\Jwt;
 use Plugins\FirebaseCore\Infrastructure\Jwt\PublicKeys;
+use Plugins\FirebaseCore\Infrastructure\Credentials\ServiceAccountKey;
+use Plugins\FirebaseCore\Infrastructure\Token\ScopedAccessToken;
 use Plugins\FirebaseCore\Infrastructure\Transport\GoogleTransport;
 use Plugins\FirebaseCore\Infrastructure\Verification\FirebaseTokenVerifier;
 use Plugins\FirebaseCore\Tests\Support\ArrayCache;
@@ -121,6 +123,117 @@ final class VerifierTest extends TestCase
         self::assertSame('1:123:android:abc', $this->verifier->verifyAppCheckToken($token)->subject);
     }
 
+    /**
+     * A verifier whose transport can actually mint an access token.
+     *
+     * The shared verifier in setUp() deliberately has no token minter: offline
+     * verification needs none, and an unwired transport throws a LogicException
+     * naming the wiring error. Consuming DOES call Google, so these two tests
+     * need the real minting path — and that means the OAuth2 exchange is itself
+     * one of the requests the fake client has to answer.
+     */
+    private function authenticatedVerifier(): FirebaseTokenVerifier
+    {
+        $transport = new GoogleTransport($this->http);
+
+        $transport->authenticatedBy(new ScopedAccessToken(
+            ServiceAccountKey::parse(TestKeys::serviceAccountJson(), $transport),
+            new ArrayCache($this->clock),
+            $this->clock,
+        ));
+
+        return new FirebaseTokenVerifier(
+            Project::of(self::PROJECT, self::NUMBER),
+            new PublicKeys($transport, new ArrayCache($this->clock)),
+            $transport,
+            $this->clock,
+        );
+    }
+
+    /** The App Check token the consume tests present. */
+    private function appCheckToken(): string
+    {
+        return $this->sign([
+            'iss' => 'https://firebaseappcheck.googleapis.com/' . self::NUMBER,
+            'aud' => ['projects/' . self::NUMBER],
+            'sub' => '1:123:android:abc',
+            'iat' => $this->clock->timestamp() - 10,
+            'exp' => $this->clock->timestamp() + 3600,
+        ]);
+    }
+
+    /** @return list<array{method:string,url:string,options:array}> */
+    private function consumeCalls(): array
+    {
+        return array_values(array_filter(
+            $this->http->sent,
+            static fn (array $sent): bool => str_contains((string) ($sent['url'] ?? ''), ':verifyAppCheckToken'),
+        ));
+    }
+
+    /**
+     * Regression: the token sent to the consume endpoint must be the STRIPPED
+     * one.
+     *
+     * `verifyAppCheckToken()` stripped a `Bearer ` prefix for the offline
+     * verify but passed the ORIGINAL argument to the consume call, so a caller
+     * who handed over a raw header value got a token that verified correctly
+     * and was then posted to Google as `Bearer eyJ...`. The API rejects that,
+     * and the refusal surfaces as "verification could not run" — a 503 on a
+     * request whose token was in fact perfectly valid, and one that no amount
+     * of staring at the token explains.
+     *
+     * Passing the prefix is the common mistake the stripper exists to forgive,
+     * so the forgiving path has to reach BOTH uses or it forgives nothing.
+     */
+    #[Test]
+    public function consuming_sends_the_token_without_its_bearer_prefix(): void
+    {
+        $token = $this->appCheckToken();
+
+        $this->http->queue(200, ['access_token' => 'minted', 'expires_in' => 3600]);
+        $this->http->queue(200, ['alreadyConsumed' => false]);
+
+        $this->authenticatedVerifier()
+            ->verifyAppCheckToken('Bearer ' . $token, consumeReplayProtection: true);
+
+        $calls = $this->consumeCalls();
+
+        self::assertCount(1, $calls, 'the consume endpoint should have been called once');
+        self::assertSame(
+            $token,
+            $calls[0]['options']['json']['app_check_token'] ?? null,
+            'the consume call must carry the stripped token, not the raw header value',
+        );
+    }
+
+    /**
+     * Regression: a consume is never retried.
+     *
+     * Consuming is not idempotent. With `retries: 1`, a first call that
+     * SUCCEEDED but whose response was lost is sent a second time, and Google
+     * answers `alreadyConsumed: true` — so the retry refuses a request the
+     * server had already accepted, and a client with a valid token is told it
+     * replayed one. A lost response has to surface to the caller, who retries
+     * with a FRESH token; it must never be re-sent with the spent one.
+     */
+    #[Test]
+    public function a_failed_consume_is_not_retried(): void
+    {
+        $this->http->queue(200, ['access_token' => 'minted', 'expires_in' => 3600]);
+        // One 500. A retrying transport would send a second consume request.
+        $this->http->queue(500, ['error' => ['message' => 'backend error']]);
+
+        try {
+            $this->authenticatedVerifier()
+                ->verifyAppCheckToken($this->appCheckToken(), consumeReplayProtection: true);
+        } catch (\Throwable) {
+            // The shape of the failure is not what this test pins.
+        }
+
+        self::assertCount(1, $this->consumeCalls(), 'a non-idempotent consume must be attempted exactly once');
+    }
+
     // ── The refusals, one per check ─────────────────────────────────────────
 
     #[Test]
@@ -143,6 +256,53 @@ final class VerifierTest extends TestCase
         $this->expectExceptionMessageMatches('/RS256 only/');
 
         $this->verifier->verifyIdToken($header . '.' . $payload . '.');
+    }
+
+    #[Test]
+    public function the_refusal_of_an_unsigned_token_names_the_emulator(): void
+    {
+        // The refusal above is correct and was being read as a bug. `alg: none`
+        // has one cause in practice — the Auth emulator — and a developer who
+        // has just set FIREBASE_AUTH_EMULATOR_HOST sees only "RS256 only" and
+        // goes looking for the switch that turns verification off. There is
+        // none, by design, so the message has to say so.
+        $header  = Jwt::encode((string) json_encode(['alg' => 'none', 'typ' => 'JWT']));
+        $payload = Jwt::encode((string) json_encode([
+            'iss' => 'https://securetoken.google.com/' . self::PROJECT,
+            'aud' => self::PROJECT,
+            'sub' => 'user-1',
+            'iat' => $this->clock->timestamp(),
+            'exp' => $this->clock->timestamp() + 3600,
+        ]));
+
+        try {
+            $this->verifier->verifyIdToken($header . '.' . $payload . '.');
+            self::fail('An unsigned token must be refused.');
+        } catch (TokenException $e) {
+            self::assertStringContainsString('emulator', $e->getMessage());
+            self::assertStringContainsString('every configuration', $e->getMessage());
+        }
+    }
+
+    #[Test]
+    public function a_wrong_algorithm_that_is_not_none_gets_no_emulator_hint(): void
+    {
+        // The hint is specific to `alg: none`. An HS256 forgery is an attack,
+        // not a misconfigured laptop, and telling an attacker about the
+        // emulator is noise at best.
+        $header  = Jwt::encode((string) json_encode(['alg' => 'HS256', 'typ' => 'JWT']));
+        $payload = Jwt::encode((string) json_encode(['sub' => 'attacker']));
+
+        try {
+            // A VALID base64url signature that is simply wrong: parse() rejects
+            // malformed base64url before the algorithm is ever looked at, so a
+            // junk signature would test the parser instead of the alg check.
+            $this->verifier->verifyIdToken($header . '.' . $payload . '.' . Jwt::encode('wrong'));
+            self::fail('An HS256 token must be refused.');
+        } catch (TokenException $e) {
+            self::assertStringContainsString('RS256 only', $e->getMessage());
+            self::assertStringNotContainsString('emulator', $e->getMessage());
+        }
     }
 
     #[Test]

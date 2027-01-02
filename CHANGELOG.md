@@ -4,6 +4,134 @@ All notable changes to this plugin are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2027-01-02
+
+### Added
+
+- **`AuthTokenContract`: `createCustomToken()` and `createSessionCookie()`.**
+  The two credentials a server issues on a user's behalf, and the two biggest
+  remaining gaps against `kreait/firebase-php`'s `Auth`. The verifier could
+  already *check* a session cookie and nothing could *produce* one, so that path
+  was untestable end to end from inside this stack.
+
+  A custom token is signed locally when there is a private key and through IAM
+  `signBlob` otherwise, so **this works on Cloud Run, Cloud Functions and GKE
+  Workload Identity**, where `kreait/firebase-php` cannot mint custom tokens at
+  all — it requires a private key.
+
+  It is a **separate contract, not methods on `FirebaseAppContract`**, because
+  `Provider::register()` honours a project's own app binding and a new method on
+  that interface would break every such binding. It is built from the app's
+  existing published surface (`project()`, `signer()`, `transport()`,
+  `endpoint()`), so a project's own app implementation keeps working unchanged.
+
+  Four things it gets right that are easy to get wrong, each pinned by a
+  mutation-checked test:
+
+  - **Developer claims are NESTED under `claims`, not merged at the top level.**
+    Firebase reads them from that object; written at the top level they are
+    dropped in silence and the symptom is a security rule that never matches,
+    days later and in someone else's code.
+  - **`validDuration` is sent as a STRING of seconds.** The REST field is a
+    Duration and a JSON number is rejected with an error naming neither the
+    field nor the type.
+  - **A tenant-aware app posts to `projects/<id>/tenants/<tenant>`** and stamps
+    `tenant_id` into the custom token. Without either, a multi-tenant deployment
+    signs every user into the default tenant — and it succeeds.
+  - **The session-cookie exchange is never retried.** A retry on a lost response
+    mints a second cookie nobody holds, and session cookies are revoked per
+    *user*, not per cookie.
+
+  Refused before anything is signed or sent: reserved claim names (Google
+  rejects those at *exchange*, so the failure would otherwise land on the
+  client with no mention of the claim), a uid over 128 **bytes**, a custom-token
+  TTL outside 1–3600s, a cookie TTL outside 300–1209600s, and an empty ID token.
+
+  Neither method performs authorization, and the contract says so: deciding
+  that a request may mint a credential for user X belongs in the calling
+  module's service layer. A controller passing request input straight into
+  `createCustomToken()` has written an account-takeover endpoint.
+
+### Fixed
+
+- **The app was built once per RESOLUTION, not once per request.** `register()`
+  used `bind()`, which defaults to `shared: false`, so a request injecting
+  `FirebaseAppContract` and `TokenVerifierContract` resolved **two apps** — two
+  credential resolutions and two in-process token memos. On a keyless runtime
+  that is two metadata-server round trips on every request; on a laptop it stats
+  the gcloud file twice. The Provider docblock had promised "the app is built
+  lazily and ONCE PER REQUEST", and that the four conveniences "are the same
+  objects, resolved from the same app" — neither was true since 1.0.0.
+
+  All six bindings are now `singleton()`, which in a `ModuleContainer` means
+  resolved once and shared *within the request* — the container is per request
+  and discarded, so nothing leaks between them. Found because 1.2.0 is the first
+  release in which any test calls `Provider::register()` at all: the manifest was
+  asserted, `exposes()` pinned and the kernel boot exercised, while the six
+  closures doing the actual wiring had never executed.
+
+### Note
+
+- `createSessionCookie()` against the **Auth emulator** returns a cookie this
+  plugin's verifier will refuse, for the reason given under 1.1.0: the emulator
+  mints unsigned tokens. The call is routed at the emulator when the variable is
+  set, and the round trip is the only part that works.
+
+## [1.1.0] - 2027-01-02
+
+### Added
+
+- **`firebase:status`.** `FirebaseApp` has carried `describe()` and
+  `credentialTrace()` since 1.0.0 and nothing exposed either, so "which of the
+  six ADC steps won?" was answerable only by writing PHP. It now prints the
+  identity, the signing mode and the full credential chain, and then **mints a
+  real access token**, because resolving a credential only proves a file parsed
+  — it says nothing about a revoked key, a deleted service account or a clock
+  too far out for the JWT-bearer exchange, and each of those is silent until
+  production. `--offline` skips the exchange. Under an emulator the exchange is
+  reported as skipped rather than faked, since an emulator takes the literal
+  token `owner` and verifies nothing.
+
+  It builds its own app through `FirebaseCore::fromEnvironment()` instead of
+  receiving one, because an unresolvable credential is its most important
+  output: injecting `?FirebaseAppContract` and getting null would collapse
+  "firebase.core is absent", "the key file is malformed" and "the metadata
+  server timed out" into one blank. It is registered in `Provider::boot()` as
+  well as `module.json`, because `DeclaredCommands` skips any command whose
+  constructor takes a parameter — the manifest alone leaves it declared,
+  documented and unreachable, which is how `hkm-plugin-push` once lost
+  `push:status`.
+
+### Fixed
+
+- **`APP_ENV` was read and not declared in `config[]`.** It drives the emulator
+  guard — the check that refuses to boot when an emulator variable is set in
+  production — so it was the load-bearing variable that no manifest mentioned.
+  `BootTest` asserted a hard-coded list of read keys and that list did not
+  include it, which is how it survived. Being `APP_`-prefixed it is the
+  project's to own (`FrameworkVars`), so `hkm plugins enable` will not write it
+  per-plugin; declaring it is documentation, not a claim.
+
+- **An unsigned token's refusal now names the emulator.** `alg: none` has one
+  cause in practice, and a developer who has just set
+  `FIREBASE_AUTH_EMULATOR_HOST` saw only "RS256 only" and went looking for the
+  switch that relaxes verification. There is none and there will not be one, so
+  the message says so. The refusal itself is unchanged, and an `HS256` forgery
+  deliberately gets no such hint.
+
+### Documentation
+
+- **`FIREBASE_AUTH_EMULATOR_HOST` no longer promises what it cannot deliver.**
+  The variable is honoured by `endpoint()`, `describe()` and the production
+  guard, and Firebase **sign-in still cannot be exercised against the Auth
+  emulator**: the emulator mints unsigned tokens and `FirebaseTokenVerifier`
+  refuses those in every configuration, so `hkm-plugin-auth`'s
+  `FirebaseAuthLayer` rejects every token it issues. The verifier's docblock
+  previously advised pointing the Auth plugin "at the emulator's own
+  verification" — a mechanism that does not exist. It now states the limit, the
+  manifest entry repeats it, and `firebase:status` warns when the variable is
+  set. Emulated Firestore, Realtime Database and Storage are unaffected.
+
 ## [1.0.0] - 2026-12-30
 
 First release. The credential, token, signing and verification spine every

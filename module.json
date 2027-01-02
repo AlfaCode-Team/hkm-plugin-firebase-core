@@ -1,6 +1,6 @@
 {
     "name": "firebase-core",
-    "version": "1.0.0",
+    "version": "1.2.0",
     "kernel": "^1.21.0",
     "solves": "firebase.core",
     "type": "module",
@@ -12,9 +12,16 @@
         "Plugins\\FirebaseCore\\API\\Contracts\\FirebaseTransportContract",
         "Plugins\\FirebaseCore\\API\\Contracts\\GoogleTokenContract",
         "Plugins\\FirebaseCore\\API\\Contracts\\GoogleSignerContract",
-        "Plugins\\FirebaseCore\\API\\Contracts\\TokenVerifierContract"
+        "Plugins\\FirebaseCore\\API\\Contracts\\TokenVerifierContract",
+        "Plugins\\FirebaseCore\\API\\Contracts\\AuthTokenContract"
     ],
     "routes": [],
+    "commands": [
+        {
+            "name": "firebase:status",
+            "handler": "Plugins\\FirebaseCore\\Infrastructure\\Cli\\FirebaseStatusCommand"
+        }
+    ],
     "emits": [],
     "listens": [],
     "config": [
@@ -51,6 +58,13 @@
             "default": 5
         },
         {
+            "key": "APP_ENV",
+            "type": "string",
+            "required": false,
+            "default": "production",
+            "description": "Drives the emulator guard: the boot is refused when this is production and any emulator variable below is set. An unset value is READ as production, which is the safe direction."
+        },
+        {
             "key": "GOOGLE_APPLICATION_CREDENTIALS",
             "type": "string",
             "required": false
@@ -63,7 +77,8 @@
         {
             "key": "FIREBASE_AUTH_EMULATOR_HOST",
             "type": "string",
-            "required": false
+            "required": false,
+            "description": "Routes Auth endpoints at the emulator. It does NOT make emulator sign-in work: the emulator mints alg:none tokens and FirebaseTokenVerifier refuses unsigned tokens in every configuration, so hkm-plugin-auth's FirebaseAuthLayer rejects every emulator token. firebase:status warns when this is set."
         },
         {
             "key": "FIREBASE_DATABASE_EMULATOR_HOST",
